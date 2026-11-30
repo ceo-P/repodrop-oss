@@ -168,22 +168,29 @@ func run(o options) error {
 		return errors.New("the destination was created or changed during execution")
 	}
 	backup := filepath.Join(tmp, "backup")
-	if exists {
-		if err = os.Rename(dest, backup); err != nil {
-			return fmt.Errorf("cannot back up the existing destination: %w", err)
-		}
-	}
-	if err = os.Rename(staging, dest); err != nil {
-		if exists {
-			if restoreErr := os.Rename(backup, dest); restoreErr != nil {
-				keep = true
-				return fmt.Errorf("save and recovery failed; backup remains at %s (save: %v; recovery: %v)", backup, err, restoreErr)
-			}
-		}
-		return fmt.Errorf("cannot save the repository: %w", err)
+	keep, err = replaceDestination(staging, dest, backup, exists, os.Rename)
+	if err != nil {
+		return err
 	}
 	fmt.Printf("Saved to: %s\n", dest)
 	return nil
+}
+
+func replaceDestination(staging, dest, backup string, exists bool, rename func(string, string) error) (bool, error) {
+	if exists {
+		if err := rename(dest, backup); err != nil {
+			return false, fmt.Errorf("cannot back up the existing destination: %w", err)
+		}
+	}
+	if err := rename(staging, dest); err != nil {
+		if exists {
+			if restoreErr := rename(backup, dest); restoreErr != nil {
+				return true, fmt.Errorf("save and recovery failed; backup remains at %s (save: %v; recovery: %v)", backup, err, restoreErr)
+			}
+		}
+		return false, fmt.Errorf("cannot save the repository: %w", err)
+	}
+	return false, nil
 }
 
 func extract(filename, dest string, warnings io.Writer) error {
@@ -192,6 +199,10 @@ func extract(filename, dest string, warnings io.Writer) error {
 		return err
 	}
 	defer z.Close()
+	caseSensitive, err := isCaseSensitive(dest)
+	if err != nil {
+		return fmt.Errorf("cannot check destination filesystem: %w", err)
+	}
 	root := ""
 	seen := map[string]bool{}
 	for _, entry := range z.File {
@@ -218,7 +229,10 @@ func extract(filename, dest string, warnings io.Writer) error {
 			continue
 		}
 		rel := path.Join(parts[1:]...)
-		key := strings.ToLower(rel)
+		key := rel
+		if !caseSensitive {
+			key = strings.ToLower(rel)
+		}
 		if seen[key] {
 			return fmt.Errorf("duplicate archive path: %s", rel)
 		}
@@ -267,4 +281,28 @@ func extract(filename, dest string, warnings io.Writer) error {
 		return errors.New("archive is empty")
 	}
 	return nil
+}
+
+func isCaseSensitive(dest string) (sensitive bool, resultErr error) {
+	dir, err := os.MkdirTemp(dest, ".repodrop-case-")
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil && resultErr == nil {
+			resultErr = err
+		}
+	}()
+	upper := filepath.Join(dir, "CaseProbe")
+	if err := os.WriteFile(upper, nil, 0600); err != nil {
+		return false, err
+	}
+	_, err = os.Stat(filepath.Join(dir, "caseprobe"))
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }

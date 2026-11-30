@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +87,31 @@ func TestExtractRejectsUnsafeArchives(t *testing.T) {
 	}
 }
 
+func TestExtractCaseDistinctFiles(t *testing.T) {
+	archive := makeArchive(t, []zipEntry{{"root/Foo.txt", "upper", 0644}, {"root/foo.txt", "lower", 0644}})
+	dest := t.TempDir()
+	sensitive, err := isCaseSensitive(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = extract(archive, dest, &bytes.Buffer{})
+	if !sensitive {
+		if err == nil || !strings.Contains(err.Error(), "duplicate archive path") {
+			t.Fatalf("expected a collision error on a case-insensitive filesystem, got %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"Foo.txt": "upper", "foo.txt": "lower"} {
+		data, err := os.ReadFile(filepath.Join(dest, name))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s: got %q, %v; want %q", name, data, err, want)
+		}
+	}
+}
+
 func TestExistingDestinationNeedsInteractiveConfirmation(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "existing")
 	if err := os.Mkdir(dest, 0755); err != nil {
@@ -108,5 +134,87 @@ func TestExistingDestinationNeedsInteractiveConfirmation(t *testing.T) {
 	data, err := os.ReadFile(file)
 	if err != nil || string(data) != "original" {
 		t.Fatalf("existing file changed: %q, %v", data, err)
+	}
+}
+
+func TestReplaceDestinationFailures(t *testing.T) {
+	tests := []struct {
+		name        string
+		failCalls   map[int]bool
+		wantKeep    bool
+		wantOldPath string
+		wantMessage string
+	}{
+		{"backup fails", map[int]bool{1: true}, false, "destination", "cannot back up"},
+		{"save fails and restores", map[int]bool{2: true}, false, "destination", "cannot save"},
+		{"save and restore fail", map[int]bool{2: true, 3: true}, true, "backup", "save and recovery failed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dest := filepath.Join(root, "destination")
+			staging := filepath.Join(root, "staging")
+			backup := filepath.Join(root, "backup")
+			for _, dir := range []string{dest, staging} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dest, "old.txt"), []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(staging, "new.txt"), []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			rename := func(old, new string) error {
+				calls++
+				if tc.failCalls[calls] {
+					return errors.New("simulated failure")
+				}
+				return os.Rename(old, new)
+			}
+			keep, err := replaceDestination(staging, dest, backup, true, rename)
+			if err == nil || !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if keep != tc.wantKeep {
+				t.Fatalf("keep = %v, want %v", keep, tc.wantKeep)
+			}
+			if tc.wantKeep && !strings.Contains(err.Error(), backup) {
+				t.Fatal("recovery error must identify the backup")
+			}
+			oldFile := filepath.Join(root, tc.wantOldPath, "old.txt")
+			data, err := os.ReadFile(oldFile)
+			if err != nil || string(data) != "original" {
+				t.Fatalf("original data missing at %s: %q, %v", oldFile, data, err)
+			}
+		})
+	}
+}
+
+func TestReplaceDestinationSuccess(t *testing.T) {
+	root := t.TempDir()
+	dest, staging, backup := filepath.Join(root, "destination"), filepath.Join(root, "staging"), filepath.Join(root, "backup")
+	for _, dir := range []string{dest, staging} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dest, "old.txt"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "new.txt"), []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keep, err := replaceDestination(staging, dest, backup, true, os.Rename)
+	if err != nil || keep {
+		t.Fatalf("unexpected result: keep=%v err=%v", keep, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "new.txt")); err != nil || string(data) != "new" {
+		t.Fatalf("new content: %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(backup, "old.txt")); err != nil || string(data) != "old" {
+		t.Fatalf("backup content: %q, %v", data, err)
 	}
 }
