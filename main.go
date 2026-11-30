@@ -52,7 +52,7 @@ func parseArgs(args []string) (options, error) {
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
-		fmt.Println("使い方: repodrop owner/repo [--branch ブランチ名] [--output 保存先]")
+		fmt.Println("Usage: repodrop owner/repo [--branch name] [--output path]")
 		return
 	}
 	o, err := parseArgs(os.Args[1:])
@@ -111,7 +111,7 @@ func run(o options) error {
 		if err != nil || st.Mode()&os.ModeCharDevice == 0 {
 			return errors.New("the destination exists, but confirmation is not available")
 		}
-		fmt.Fprintf(os.Stderr, "保存先 %s を置き換えますか？ [y/N]: ", dest)
+		fmt.Fprintf(os.Stderr, "Replace folder %s and all its contents? [y/N]: ", dest)
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		if err != nil {
 			return errors.New("cannot read the overwrite confirmation")
@@ -182,7 +182,7 @@ func run(o options) error {
 		}
 		return fmt.Errorf("cannot save the repository: %w", err)
 	}
-	fmt.Printf("保存しました: %s\n", dest)
+	fmt.Printf("Saved to: %s\n", dest)
 	return nil
 }
 
@@ -224,7 +224,7 @@ func extract(filename, dest string, warnings io.Writer) error {
 		}
 		seen[key] = true
 		if entry.Mode()&os.ModeSymlink != 0 {
-			fmt.Fprintf(warnings, "シンボリックリンクを除外しました: %s\n", rel)
+			fmt.Fprintf(warnings, "Skipped symbolic link: %s\n", rel)
 			continue
 		}
 		target := filepath.Join(dest, filepath.FromSlash(rel))
