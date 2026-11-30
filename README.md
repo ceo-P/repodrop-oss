@@ -59,3 +59,7 @@ go build -o repodrop.exe .
 - [要件整理](docs/requirements.md)
 - [技術選定の検討](docs/technology-options.md)
 - [初版の設計](docs/design.md)
+
+## ライセンス
+
+[MIT License](LICENSE)
