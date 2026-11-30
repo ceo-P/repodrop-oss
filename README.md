@@ -40,6 +40,20 @@ go build -o repodrop.exe .
 
 シンボリックリンクは保存せず、その旨を表示します。Git LFSの実体とサブモジュールは別途取得しません。
 
+## エラー・メッセージへの対処
+
+| 表示されるメッセージ | 確認すること |
+| --- | --- |
+| `specify the repository as owner/repo` | リポジトリを `owner/repo` の形式で指定してください。 |
+| `invalid argument` / `invalid value for` | コマンドの引数を確認してください。`--branch` と `--output` にはそれぞれ値が必要です。 |
+| `cannot download from GitHub` | `gh` のインストールとログイン状態、リポジトリへのアクセス権、リポジトリ名・ブランチ名、ネットワーク接続を確認してください。非公開リポジトリへの権限がない場合も、このメッセージが表示されます。 |
+| `cannot access the destination's parent directory` | `--output` で指定した保存先の親ディレクトリが存在し、アクセスできるか確認してください。 |
+| `the current directory or its parent cannot be used as the destination` | 現在のディレクトリやその親ではなく、保存するフォルダーまで指定してください。例：`../repo`。 |
+| `the destination exists, but confirmation is not available` | 保存先がすでにあります。ターミナルから実行して置き換えを確認するか、別の保存先を指定してください。 |
+| `cannot extract archive` | 取得したアーカイブを展開できませんでした。メッセージの詳細を確認し、取得元や保存先の権限・空き容量を確認してください。 |
+| `save and recovery failed; backup remains at ...` | 保存にも元のフォルダーの復旧にも失敗しています。表示された退避先を削除せず、中身を確認してから手動で復旧してください。 |
+| `Skipped symbolic link` | エラーではありません。表示されたシンボリックリンクを除外し、ほかの内容の取得を続けます。 |
+
 ## 開発資料
 
 - [要件整理](docs/requirements.md)
