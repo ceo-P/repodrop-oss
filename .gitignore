@@ -1,0 +1,12 @@
+# ビルド成果物
+/repodrop
+/repodrop.exe
+*.test
+*.test.exe
+
+# テストのカバレッジ出力
+coverage.out
+
+# OSが作成するファイル
+.DS_Store
+Thumbs.db
