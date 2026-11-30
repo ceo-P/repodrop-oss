@@ -1,0 +1,270 @@
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+type options struct{ owner, repo, branch, output string }
+
+func parseArgs(args []string) (options, error) {
+	var o options
+	var repo string
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--branch" || a == "--output" {
+			if seen[a] || i+1 == len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "--") {
+				return o, fmt.Errorf("invalid value for %s", a)
+			}
+			seen[a] = true
+			i++
+			if a == "--branch" {
+				o.branch = args[i]
+			} else {
+				o.output = args[i]
+			}
+		} else if strings.HasPrefix(a, "-") || repo != "" {
+			return o, fmt.Errorf("invalid argument: %s", a)
+		} else {
+			repo = a
+		}
+	}
+	p := strings.Split(repo, "/")
+	if len(p) != 2 || p[0] == "" || p[1] == "" || p[0] == "." || p[0] == ".." || p[1] == "." || p[1] == ".." || strings.ContainsAny(repo, "\\?#% ") {
+		return o, errors.New("specify the repository as owner/repo")
+	}
+	o.owner, o.repo = p[0], p[1]
+	if o.output == "" {
+		o.output = o.repo
+	}
+	return o, nil
+}
+
+func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
+		fmt.Println("使い方: repodrop owner/repo [--branch ブランチ名] [--output 保存先]")
+		return
+	}
+	o, err := parseArgs(os.Args[1:])
+	if err == nil {
+		err = run(o)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(o options) error {
+	dest, err := filepath.Abs(o.output)
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(dest, cwd)
+	if err != nil && filepath.VolumeName(dest) == filepath.VolumeName(cwd) {
+		return err
+	}
+	if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return errors.New("the current directory or its parent cannot be used as the destination")
+	}
+	parent := filepath.Dir(dest)
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return fmt.Errorf("cannot access the destination's parent directory: %w", err)
+	}
+	resolvedCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return err
+	}
+	resolvedDest := filepath.Join(resolvedParent, filepath.Base(dest))
+	resolvedRel, err := filepath.Rel(resolvedDest, resolvedCwd)
+	if err != nil && filepath.VolumeName(resolvedDest) == filepath.VolumeName(resolvedCwd) {
+		return err
+	}
+	if err == nil && (resolvedRel == "." || (resolvedRel != ".." && !strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)))) {
+		return errors.New("the current directory or its parent cannot be used as the destination")
+	}
+	info, err := os.Lstat(dest)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect the destination: %w", err)
+	}
+	if exists {
+		if !info.IsDir() {
+			return errors.New("the destination is not a directory")
+		}
+		st, err := os.Stdin.Stat()
+		if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+			return errors.New("the destination exists, but confirmation is not available")
+		}
+		fmt.Fprintf(os.Stderr, "保存先 %s を置き換えますか？ [y/N]: ", dest)
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil {
+			return errors.New("cannot read the overwrite confirmation")
+		}
+		if v := strings.ToLower(strings.TrimSpace(line)); v != "y" && v != "yes" {
+			return errors.New("operation cancelled")
+		}
+	}
+	tmp, err := os.MkdirTemp(parent, ".repodrop-")
+	if err != nil {
+		return fmt.Errorf("cannot create a temporary directory: %w", err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			if e := os.RemoveAll(tmp); e != nil {
+				fmt.Fprintf(os.Stderr, "Cannot remove temporary directory: %s: %v\n", tmp, e)
+			}
+		}
+	}()
+	archive := filepath.Join(tmp, "archive.zip")
+	f, err := os.Create(archive)
+	if err != nil {
+		return err
+	}
+	endpoint := "repos/" + url.PathEscape(o.owner) + "/" + url.PathEscape(o.repo) + "/zipball"
+	if o.branch != "" {
+		endpoint += "/" + url.PathEscape(o.branch)
+	}
+	cmd := exec.Command("gh", "api", endpoint)
+	cmd.Stdout = f
+	// ghのエラーには機密情報が含まれる可能性があるため、そのまま表示しない。
+	err = cmd.Run()
+	closeErr := f.Close()
+	if err != nil {
+		return fmt.Errorf("cannot download from GitHub; check gh installation and authentication, repository access, repository and branch names, and network connection: %w", err)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	staging := filepath.Join(tmp, "content")
+	if err = os.Mkdir(staging, 0700); err != nil {
+		return err
+	}
+	if err = extract(archive, staging, os.Stderr); err != nil {
+		return fmt.Errorf("cannot extract archive: %w", err)
+	}
+	current, statErr := os.Lstat(dest)
+	if exists {
+		if statErr != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
+			return errors.New("the destination changed after confirmation; operation cancelled")
+		}
+	} else if !os.IsNotExist(statErr) {
+		return errors.New("the destination was created or changed during execution")
+	}
+	backup := filepath.Join(tmp, "backup")
+	if exists {
+		if err = os.Rename(dest, backup); err != nil {
+			return fmt.Errorf("cannot back up the existing destination: %w", err)
+		}
+	}
+	if err = os.Rename(staging, dest); err != nil {
+		if exists {
+			if restoreErr := os.Rename(backup, dest); restoreErr != nil {
+				keep = true
+				return fmt.Errorf("save and recovery failed; backup remains at %s (save: %v; recovery: %v)", backup, err, restoreErr)
+			}
+		}
+		return fmt.Errorf("cannot save the repository: %w", err)
+	}
+	fmt.Printf("保存しました: %s\n", dest)
+	return nil
+}
+
+func extract(filename, dest string, warnings io.Writer) error {
+	z, err := zip.OpenReader(filename)
+	if err != nil {
+		return err
+	}
+	defer z.Close()
+	root := ""
+	seen := map[string]bool{}
+	for _, entry := range z.File {
+		name := entry.Name
+		if strings.Contains(name, "\\") || strings.HasPrefix(name, "/") {
+			return fmt.Errorf("invalid archive path: %s", name)
+		}
+		parts := strings.Split(strings.TrimSuffix(name, "/"), "/")
+		for _, p := range parts {
+			if p == "" || p == "." || p == ".." || strings.Contains(p, ":") {
+				return fmt.Errorf("invalid archive path: %s", name)
+			}
+		}
+		if root == "" {
+			root = parts[0]
+		}
+		if parts[0] != root {
+			return errors.New("archive contains multiple root directories")
+		}
+		if len(parts) == 1 {
+			if !entry.FileInfo().IsDir() {
+				return errors.New("invalid archive root")
+			}
+			continue
+		}
+		rel := path.Join(parts[1:]...)
+		key := strings.ToLower(rel)
+		if seen[key] {
+			return fmt.Errorf("duplicate archive path: %s", rel)
+		}
+		seen[key] = true
+		if entry.Mode()&os.ModeSymlink != 0 {
+			fmt.Fprintf(warnings, "シンボリックリンクを除外しました: %s\n", rel)
+			continue
+		}
+		target := filepath.Join(dest, filepath.FromSlash(rel))
+		if entry.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.Mode().IsRegular() {
+			return fmt.Errorf("unsupported file type: %s", rel)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		in, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0644)
+		if entry.Mode()&0111 != 0 {
+			mode = 0755
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			in.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if root == "" {
+		return errors.New("archive is empty")
+	}
+	return nil
+}
