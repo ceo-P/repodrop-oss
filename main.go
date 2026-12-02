@@ -14,7 +14,10 @@ import (
 	"strings"
 )
 
-type options struct{ owner, repo, branch, output string }
+type options struct {
+	owner, repo, branch, output string
+	preserveGit                 bool
+}
 
 func parseArgs(args []string) (options, error) {
 	var o options
@@ -22,7 +25,13 @@ func parseArgs(args []string) (options, error) {
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--branch" || a == "--output" {
+		if a == "--preserve-git" {
+			if seen[a] {
+				return o, fmt.Errorf("duplicate option: %s", a)
+			}
+			seen[a] = true
+			o.preserveGit = true
+		} else if a == "--branch" || a == "--output" {
 			if seen[a] || i+1 == len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "--") {
 				return o, fmt.Errorf("invalid value for %s", a)
 			}
@@ -52,7 +61,7 @@ func parseArgs(args []string) (options, error) {
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
-		fmt.Println("Usage: repodrop owner/repo [--branch name] [--output path]")
+		fmt.Println("Usage: repodrop owner/repo [--branch name] [--output path] [--preserve-git]")
 		return
 	}
 	o, err := parseArgs(os.Args[1:])
@@ -100,6 +109,7 @@ func run(o options) error {
 	}
 	info, err := os.Lstat(dest)
 	exists := err == nil
+	preserveGit := false
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("cannot inspect the destination: %w", err)
 	}
@@ -107,11 +117,27 @@ func run(o options) error {
 		if !info.IsDir() {
 			return errors.New("the destination is not a directory")
 		}
+		if o.preserveGit {
+			gitInfo, gitErr := os.Lstat(filepath.Join(dest, ".git"))
+			switch {
+			case os.IsNotExist(gitErr):
+			case gitErr != nil:
+				return fmt.Errorf("cannot inspect .git: %w", gitErr)
+			case !gitInfo.IsDir():
+				return errors.New("--preserve-git requires .git to be a directory; Git worktrees and symbolic links are not supported")
+			default:
+				preserveGit = true
+			}
+		}
 		st, err := os.Stdin.Stat()
 		if err != nil || st.Mode()&os.ModeCharDevice == 0 {
 			return errors.New("the destination exists, but confirmation is not available")
 		}
-		fmt.Fprintf(os.Stderr, "Replace folder %s and all its contents? [y/N]: ", dest)
+		if preserveGit {
+			fmt.Fprintf(os.Stderr, "Keep .git and replace all other files in %s? Local files, including uncommitted and ignored files, will be replaced or deleted. [y/N]: ", dest)
+		} else {
+			fmt.Fprintf(os.Stderr, "Replace folder %s and all its contents? [y/N]: ", dest)
+		}
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		if err != nil {
 			return errors.New("cannot read the overwrite confirmation")
@@ -159,6 +185,17 @@ func run(o options) error {
 	if err = extract(archive, staging, os.Stderr); err != nil {
 		return fmt.Errorf("cannot extract archive: %w", err)
 	}
+	if preserveGit {
+		entries, err := os.ReadDir(staging)
+		if err != nil {
+			return fmt.Errorf("cannot inspect extracted files: %w", err)
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name(), ".git") {
+				return errors.New("cannot preserve .git: the archive contains a conflicting .git path")
+			}
+		}
+	}
 	current, statErr := os.Lstat(dest)
 	if exists {
 		if statErr != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
@@ -168,12 +205,40 @@ func run(o options) error {
 		return errors.New("the destination was created or changed during execution")
 	}
 	backup := filepath.Join(tmp, "backup")
-	keep, err = replaceDestination(staging, dest, backup, exists, os.Rename)
+	if preserveGit {
+		keep, err = replacePreservingGit(staging, dest, backup, os.Rename)
+	} else {
+		keep, err = replaceDestination(staging, dest, backup, exists, os.Rename)
+	}
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Saved to: %s\n", dest)
 	return nil
+}
+
+func replacePreservingGit(staging, dest, backup string, rename func(string, string) error) (bool, error) {
+	if err := rename(dest, backup); err != nil {
+		return false, fmt.Errorf("cannot back up the existing destination: %w", err)
+	}
+	backupGit := filepath.Join(backup, ".git")
+	stagingGit := filepath.Join(staging, ".git")
+	if err := rename(backupGit, stagingGit); err != nil {
+		if restoreErr := rename(backup, dest); restoreErr != nil {
+			return true, fmt.Errorf("cannot preserve .git or restore the destination; backup remains at %s (preserve: %v; recovery: %v)", backup, err, restoreErr)
+		}
+		return false, fmt.Errorf("cannot preserve .git: %w", err)
+	}
+	if err := rename(staging, dest); err != nil {
+		if gitErr := rename(stagingGit, backupGit); gitErr != nil {
+			return true, fmt.Errorf("save and recovery failed; files remain at %s and .git remains at %s (save: %v; recovery: %v)", backup, stagingGit, err, gitErr)
+		}
+		if restoreErr := rename(backup, dest); restoreErr != nil {
+			return true, fmt.Errorf("save and recovery failed; backup remains at %s (save: %v; recovery: %v)", backup, err, restoreErr)
+		}
+		return false, fmt.Errorf("cannot save the repository: %w", err)
+	}
+	return false, nil
 }
 
 func replaceDestination(staging, dest, backup string, exists bool, rename func(string, string) error) (bool, error) {

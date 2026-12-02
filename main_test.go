@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,6 +53,13 @@ func TestParseArgs(t *testing.T) {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("accepted invalid arguments: %v", args)
 		}
+	}
+	preserved, err := parseArgs([]string{"owner/repo", "--preserve-git"})
+	if err != nil || !preserved.preserveGit {
+		t.Fatalf("--preserve-git was not accepted: %+v %v", preserved, err)
+	}
+	if _, err := parseArgs([]string{"owner/repo", "--preserve-git", "--preserve-git"}); err == nil {
+		t.Fatal("accepted duplicate --preserve-git")
 	}
 }
 
@@ -137,6 +145,25 @@ func TestExistingDestinationNeedsInteractiveConfirmation(t *testing.T) {
 	}
 }
 
+func TestPreserveGitRejectsGitFile(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "existing")
+	if err := os.Mkdir(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitFile := filepath.Join(dest, ".git")
+	if err := os.WriteFile(gitFile, []byte("gitdir: /example"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := run(options{owner: "o", repo: "r", output: dest, preserveGit: true})
+	if err == nil || !strings.Contains(err.Error(), "Git worktrees") {
+		t.Fatalf("expected an unsupported Git worktree error, got %v", err)
+	}
+	data, err := os.ReadFile(gitFile)
+	if err != nil || string(data) != "gitdir: /example" {
+		t.Fatalf(".git file changed: %q, %v", data, err)
+	}
+}
+
 func TestReplaceDestinationFailures(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -216,5 +243,117 @@ func TestReplaceDestinationSuccess(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(backup, "old.txt")); err != nil || string(data) != "old" {
 		t.Fatalf("backup content: %q, %v", data, err)
+	}
+}
+
+func TestReplacePreservingGit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for this test")
+	}
+	root := t.TempDir()
+	dest := filepath.Join(root, "destination")
+	staging := filepath.Join(root, "staging")
+	backup := filepath.Join(root, "backup")
+	for _, dir := range []string{dest, staging} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dest}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimRight(string(out), "\r\n")
+	}
+	git("init", "-q")
+	git("remote", "add", "origin", "https://example.com/owner/repo.git")
+	for name, content := range map[string]string{"modified.txt": "old", "deleted.txt": "delete"} {
+		if err := os.WriteFile(filepath.Join(dest, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", ".")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+	commit := git("rev-parse", "HEAD")
+	for name, content := range map[string]string{"modified.txt": "new", "added.txt": "added"} {
+		if err := os.WriteFile(filepath.Join(staging, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep, err := replacePreservingGit(staging, dest, backup, os.Rename)
+	if err != nil || keep {
+		t.Fatalf("unexpected result: keep=%v err=%v", keep, err)
+	}
+	if got := git("rev-parse", "HEAD"); got != commit {
+		t.Fatalf("commit changed: %s", got)
+	}
+	if got := git("remote", "get-url", "origin"); got != "https://example.com/owner/repo.git" {
+		t.Fatalf("remote changed: %s", got)
+	}
+	status := git("status", "--porcelain")
+	for _, expected := range []string{" M modified.txt", " D deleted.txt", "?? added.txt"} {
+		if !strings.Contains("\n"+status, "\n"+expected) {
+			t.Errorf("missing %q in status:\n%s", expected, status)
+		}
+	}
+}
+
+func TestReplacePreservingGitFailures(t *testing.T) {
+	tests := []struct {
+		name           string
+		failCalls      map[int]bool
+		wantKeep       bool
+		oldDir, gitDir string
+	}{
+		{"backup fails", map[int]bool{1: true}, false, "destination", "destination"},
+		{"move git fails and restores", map[int]bool{2: true}, false, "destination", "destination"},
+		{"move git and restore fail", map[int]bool{2: true, 3: true}, true, "backup", "backup"},
+		{"save fails and restores", map[int]bool{3: true}, false, "destination", "destination"},
+		{"save and git restore fail", map[int]bool{3: true, 4: true}, true, "backup", "staging"},
+		{"save and destination restore fail", map[int]bool{3: true, 5: true}, true, "backup", "backup"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dest, staging, backup := filepath.Join(root, "destination"), filepath.Join(root, "staging"), filepath.Join(root, "backup")
+			for _, dir := range []string{dest, staging, filepath.Join(dest, ".git")} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dest, "old.txt"), []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, ".git", "config"), []byte("git data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			rename := func(old, new string) error {
+				calls++
+				if tc.failCalls[calls] {
+					return errors.New("simulated failure")
+				}
+				return os.Rename(old, new)
+			}
+			keep, err := replacePreservingGit(staging, dest, backup, rename)
+			if err == nil || keep != tc.wantKeep {
+				t.Fatalf("keep=%v err=%v", keep, err)
+			}
+			for _, file := range []struct{ path, content string }{
+				{filepath.Join(root, tc.oldDir, "old.txt"), "old"},
+				{filepath.Join(root, tc.gitDir, ".git", "config"), "git data"},
+			} {
+				data, readErr := os.ReadFile(file.path)
+				if readErr != nil || string(data) != file.content {
+					t.Errorf("missing original data %s: %q, %v", file.path, data, readErr)
+				}
+			}
+			if keep && !strings.Contains(err.Error(), filepath.Join(root, tc.gitDir)) {
+				t.Errorf("error must identify preserved data: %v", err)
+			}
+		})
 	}
 }
